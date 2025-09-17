@@ -1,0 +1,200 @@
+---
+title: "NYPD Shooting Incident Data Overview"
+author: "Bilal"
+date: "2025-07-01"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+This project explores data from the [NYPD Shooting Incident Data Report](https://catalog.data.gov/dataset/nypd-shooting-incident-data-historic), which details all recorded shooting incidents in New York City from 2006 up to the end of the most recent calendar year. The dataset is manually compiled and updated every quarter, then reviewed by the NYPD’s Office of Management Analysis and Planning before being made publicly available. Each entry corresponds to a single shooting incident and includes key details such as the time and place it occurred. It also contains demographic information about both the suspects and victims. In this project, we aim to uncover patterns and trends in shooting incidents across New York City, using the dataset to analyze temporal, geographic, and demographic factors involved in these events.
+
+### Load packages.
+```{r library,message=FALSE }
+library(tidyverse)
+library(lubridate)
+library(naniar) # for explore missing data Patterns
+library(janitor)
+library(ggplot2)
+
+```
+
+### Load the data.
+```{r load data,message=FALSE}
+path = 'https://data.cityofnewyork.us/api/views/833y-fsy8/rows.csv'
+shooting <- read_csv(path)
+```
+The data contains `r dim(shooting)[1]` shooting instances and `r dim(shooting)[2]` variables.
+
+### High level view
+```{r summary}
+glimpse(shooting)
+```
+
+## Cleaning
+
+Here we will:
+
+* Remove columns we do not need in this project
+
+* Mark "(null)" and "UNKNOWN" as NA so they dont count toward actual levels fo factors.
+
+* Parse factor columns.
+
+* Parse date columns,
+
+* Check all levels of factor columns.
+
+* According to meta, we are renaming factors for JURISDICTION_CODE. [Metadata Link](https://data.cityofnewyork.us/Public-Safety/NYPD-Shooting-Incident-Data-Historic-/833y-fsy8/about_data)
+
+* According to metadata, STATISTICAL_MURDER_FLAG is boolean indicating wither the victim died or not.
+
+
+```{r clean, warning=FALSE}
+# Drop coordinates as we are not going to focus on spatial data in this project
+shooting <- shooting %>% select(-Lon_Lat, -Longitude,-Latitude,-Y_COORD_CD,-X_COORD_CD)
+
+# (null) and UNKOWN can be substituted by NA as they hold similar meaning in this data set.
+shooting <- shooting %>%
+  mutate(across(where(~ is.character(.) | is.factor(.)), ~ifelse(. %in% c("(null)", "UNKNOWN"), NA, .)))
+
+# Find columns with less than 80 unique values and change to factors 
+cols_to_factor <- shooting %>%
+  summarise(across(everything(),
+                                  n_distinct))  %>%
+  select(where(~ .x < 80)) %>% names()
+
+
+# Change all columns with repetitive values to factors 
+shooting <- shooting %>%
+  mutate(across(all_of(cols_to_factor), ~factor(.x, ordered = FALSE)))
+
+# Parse Date
+shooting$OCCUR_DATE <- mdy(shooting$OCCUR_DATE)
+
+# rename jurisdiction factors
+shooting <- shooting %>%
+  mutate(
+    JURISDICTION_CODE = recode(
+      JURISDICTION_CODE,
+      `0` = "Patrol",
+      `1` = "Transit",
+      `2` = "Housing"
+    )
+  )
+
+# Parse STATISTICAL_MURDER_FLAG as boolean
+shooting$STATISTICAL_MURDER_FLAG <- as.logical(shooting$STATISTICAL_MURDER_FLAG)
+```
+
+Now lets check Missing or unknown values
+
+```{r NAs percent}
+data.frame("NaPercent" = round(colSums(is.na(shooting))/dim(shooting)[1] * 100,0))  %>% filter(NaPercent != 0)
+
+gg_miss_upset(shooting)
+```
+
+
+We can see from the plot and that LOC_OF_OCCUR_DESC and LOC_CLASSFCTN_DESC are extremely sparse and almost always missing together with LOCATION_DESC. We will drop them and add a missing location data flag instead.
+
+We can also see that 3 columns representing perpetrator data are usually missing together (PERP_AGE_GROUP, PERP_SEX ,PERP_RACE). We will create a flag representing missing perpetrator data to check its correlation with outer variables.
+
+```{r Drop cols and add flags}
+shooting <- shooting %>%
+  mutate(
+    MISSING_LOC_INFO = if_else(is.na(LOC_OF_OCCUR_DESC) & is.na(LOC_CLASSFCTN_DESC) & is.na(LOCATION_DESC), TRUE, FALSE),
+    MISSING_PERP_INFO = if_else(is.na(PERP_RACE) & is.na(PERP_AGE_GROUP), TRUE, FALSE) 
+  ) %>% select(-LOC_OF_OCCUR_DESC, -LOC_CLASSFCTN_DESC, -LOCATION_DESC)
+
+```
+
+
+## Plots
+Lets compare shootings per boro
+
+```{r plot shootings per boro}
+g <- ggplot(shooting, aes(x = BORO)) +
+  geom_bar() +
+  labs(title = "boros of New York City",
+       x = "boros of New York City",
+       y = "Count of Incidents")
+g
+```
+
+This plot will examine shooting per weekday.
+We can see that 
+
+```{r plot wk day}
+shooting$OCCUR_WK_DAY = as.factor(wday(shooting$OCCUR_DATE, label = TRUE))
+
+ shooting %>% group_by(OCCUR_WK_DAY) %>%
+  count() %>% ggplot(aes(x = OCCUR_WK_DAY, y = n)) +
+  geom_col() +
+  labs(title = "Number of shootings per weekday",
+       x = "Incident Occurence Day",
+       y = "Count of Incidents") 
+```
+
+This plot will examine shooting versus time of day
+
+```{r plot time}
+shooting$OCCUR_HOUR = hour(hms(as.character(shooting$OCCUR_TIME)))
+
+shooting %>%  group_by(OCCUR_HOUR) %>%
+  count() %>%  ggplot(aes(x = OCCUR_HOUR, y = n)) +
+  geom_line() +
+  labs(title = "Number of shootings vs time",
+       x = "Incident Occurence Hour",
+       y = "Count of Incidents")
+```
+
+```{r plot Missing PERP over time, warning=FALSE}
+shooting$YEAR = year(shooting$OCCUR_DATE)
+
+shooting %>%
+  group_by(YEAR) %>%
+  summarise(count_missing_perp = sum(MISSING_PERP_INFO, na.rm = TRUE),
+            total = n(),
+            prop_missing = count_missing_perp / total) %>%
+  ggplot(aes(x = YEAR, y = prop_missing)) +
+  geom_line(size = 1) +
+  geom_point() +
+  labs(
+    title = "Trend of Missing Perpetrator Info by Year",
+    x = "Year",
+    y = "Proportion of Incidents with Missing Perpetrator Info"
+  ) +
+  scale_y_continuous(labels = scales::percent_format(accuracy = 1))
+```
+The plot of Missing Perpetrator Info by Year shows a clear upward trend in missing data from 2006 to around 2011, where the proportion rose from approximately 25% to over 50%. After 2011, the rate of missing perpetrator information fluctuated but remained relatively high, with noticeable dips around 2017 and 2022. A sharp spike occurred in 2020, likely reflecting disruptions in law enforcement reporting or case resolutions during the COVID-19 pandemic. The recent years (2022–2024) show some recovery but still hover around the 40% mark. This trend suggests that a substantial portion of shooting incidents lack perpetrator data, which could impact the reliability of demographic analyses and points to a need for further investigation into case clearance rates and reporting practices.
+
+## Modelling
+We will try to get a deeper look into missing perpetrator data and its relationship with other variables using a binomial logistic model since our target is a boolean value
+
+```{r}
+model <- shooting %>%
+  select(BORO, JURISDICTION_CODE, VIC_AGE_GROUP, VIC_SEX, MISSING_PERP_INFO, OCCUR_WK_DAY, YEAR) %>%
+  glm(MISSING_PERP_INFO ~ ., data = ., family = binomial)
+summary(model)
+```
+
+As we can see from the summary, the logistic regression model explores the relationship between missing perpetrator information and a set of demographic and situational explanatory variables. The analysis reveals statistically significant associations for several variables. 
+
+For instance, the boro of occurrence plays a role: cases in Brooklyn and Queens are more likely to lack perpetrator information, while those in Manhattan and Staten Island are less likely. 
+
+Jurisdiction also matters, with the Housing authority associated with higher missing perpetrator data. Gender is a relevant factor, as male victims are more likely to have missing perpetrator data compared to females. Age group shows mixed effects, with individuals aged 45 and older associated with a reduced likelihood of missing information. The variable YEAR demonstrates a clear upward trend, suggesting systemic changes or data quality shifts over time. 
+
+Some patterns across days of the week are also significant, reflecting possible temporal dynamics in data recording. 
+
+Overall, the model helps us understand how these variables relate to the presence or absence of perpetrator information, rather than serving as a predictive tool.
+
+
+## Bias
+
+The dataset and analysis are subject to several sources of bias. The data relies on police reporting, which may under report or inconsistently capture information depending on the boro, case status, or departmental practices. Additionally, my own focus on structural data quality and general trends may overlook lived community perspectives or unrecorded incidents. To mitigate personal bias, I relied strictly on reproducible R code, cross-checked with metadata, and avoided speculative interpretations not supported by the data. Further research could incorporate qualitative sources or community-level data to build a more holistic understanding.
+
+## Conclusion
+This analysis brings up several important points to look into further. Using logistic regression, we found that missing information about perpetrators isn’t random, it’s linked to specific factors. Shootings in Brooklyn and Queens, as well as those under Housing jurisdiction, are more likely to be missing perpetrator details, while those in Manhattan and Staten Island are less likely. Cases involving male victims and more recent years also show higher odds of missing data. This supports our earlier observation that missing perpetrator info has increased over time, especially around 2020, and stayed high in recent years. These patterns could be linked to changes in reporting or challenges in investigations. It’s worth exploring whether certain precincts or times are more likely to leave out this information. Overall, the project gave a strong overview of when and where shootings happen in NYC, and showed that missing data is a serious issue that could shape how we understand these events. Future work should look more closely at why and where this missing information occurs.
